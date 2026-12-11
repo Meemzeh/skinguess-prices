@@ -2,11 +2,15 @@
 
 Lowest Steam Community Market prices for every CS2 skin, per wear, for [SKINGUESS](https://skinguess.eu).
 
-- `scripts/fetch_prices.mjs` walks the Steam Market search results for the skin categories. Steam answers
-  anonymous requests with 10 listings at a time (about 12,000 listings in total), so a run reads for at most
-  45 minutes and the next run continues where it stopped. "Too many requests" means waiting and retrying;
-  a listing that could not be read keeps its previous price.
-- `.github/workflows/prices.yml` runs every 2 hours (and on demand from the Actions tab) and force-pushes the
+- `scripts/fetch_prices.mjs` reads the redesigned Steam Community Market search. The previous
+  `/market/search/render/` endpoint began returning 404 after Valve's November 2026 migration.
+  It uses the new Search action with a structured POST fallback, and only attempts the
+  legacy endpoint with the Steam opt-out cookie as a last resort. The collector saves
+  the cursor across runs, resets invalid positions, and never skips a failed page.
+  Steam quotes are stored in USD cents **including Steam and publisher fees**.
+  Old values remain available until Steam returns replacement prices. Runs with no
+  usable prices now **fail** and do not overwrite the `prices` branch.
+- `.github/workflows/prices.yml` runs every 2 hours (and on demand or on collector changes) and force-pushes the
   result as a single commit to the **`prices`** branch, so the history does not grow.
 - The site reads `https://raw.githubusercontent.com/Meemzeh/skinguess-prices/prices/prices.json`.
 
@@ -18,3 +22,7 @@ Doppler phases.
 If GitHub ever pauses the schedule (it does that after 60 days without activity), turn it back on in the
 Actions tab. Steam has no official market API; this uses its public search results and can break if Steam
 changes them.
+
+The tests cover Steam's new JSON format, fee calculation, corrupt cursors, fallback requests,
+and failure behaviour. A push runs a short live smoke test before publishing; scheduled runs
+continue for up to 45 minutes. **Success means real new prices were retrieved**, not just an ECB update.
