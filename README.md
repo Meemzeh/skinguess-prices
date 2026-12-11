@@ -2,32 +2,32 @@
 
 Lowest Steam Community Market prices for every CS2 skin, per wear, for [SKINGUESS](https://skinguess.eu).
 
-- `scripts/fetch_prices.mjs` reads the redesigned Steam Community Market search. The previous
-  `/market/search/render/` endpoint began returning 404 after Valve's November 2026 migration.
-  It uses the new Search action with a structured POST fallback, and only attempts the
-  legacy endpoint with the Steam opt-out cookie as a last resort. The collector saves
-  the cursor across runs, resets invalid positions, and never skips a failed page.
-  Steam quotes are stored in USD cents **including Steam and publisher fees**.
-  Old values remain available until Steam returns replacement prices. Runs with no
-  usable prices now **fail** and do not overwrite the `prices` branch.
-- `.github/workflows/prices.yml` runs every 2 hours (and on demand or on collector changes) and force-pushes the
-  result as a single commit to the **`prices`** branch, so the history does not grow.
-- The site reads `https://raw.githubusercontent.com/Meemzeh/skinguess-prices/prices/prices.json`.
+Steam rebuilt its Community Market in November 2026. The old `/market/search/render/`
+endpoint began returning HTTP 404, and the new grouped search exposes just one
+representative wear for a skin. Using that representative for every wear would be wrong.
 
-`prices.json`: `{ updated, next, total, currency: "USD", usdPerEur, rateDate, usd: { "<skin>": [FN, MW, FT, WW, BS] }, sv: { ...Souvenir } }`,
-prices in US cents, `null` when nobody is selling that wear. `usdPerEur` is the daily euro rate of the European
-Central Bank (1 EUR = x USD); the site shows the prices in euro with it. StatTrak is not included and Steam does not split
-Doppler phases.
+The collector now requests **exact individual market names** (e.g.
+`AK-47 | Redline (Field-Tested)`) from Steam's `/market/orderbook` endpoint.
+It returns integer **USD cents including buyer fees**. Steam's
+`/market/priceoverview/` is the fallback; its USD price is parsed precisely.
+Neither route uses a skin group's unrelated minimum-price representative.
 
-If GitHub ever pauses the schedule (it does that after 60 days without activity), turn it back on in the
-Actions tab. Steam has no official market API; this uses its public search results and can break if Steam
-changes them.
+`scripts/skin-manifest.json` contains the 1,954 skins and valid wear combinations
+from the SKINGUESS game dataset (data.js blob `7115d569bc1bc7e28d7d1b766b129a5149ad2fe0`).
+This covers 10,451 normal/Souvenir wear combinations, including items that had
+no price in the previous cache. Not every variant has active Market listings.
+The manifest must be regenerated when the game's skin catalog changes.
 
-The tests cover Steam's new JSON format, fee calculation, corrupt cursors, fallback requests,
-and failure behaviour. A push runs a short live smoke test before publishing; scheduled runs
-continue for up to 45 minutes. **Success means real new prices were retrieved**, not just an ECB update.
+Every successful batch retains other prices, checkpoints its `next` cursor, and
+updates `updated`. `lastComplete` is set only after **all** wear combinations
+have been checked. The `prices` branch retains a compact `prices.json`
+with `usd`/`sv` arrays `[FN, MW, FT, WW, BS]` and the ECB `usdPerEur` rate.
+The website reads
+`https://raw.githubusercontent.com/Meemzeh/skinguess-prices/prices/prices.json`.
 
-The collector requests **each of the five exterior wear categories separately**. Steam's new grouped
-search otherwise returns only one market result per skin and misses the other wears. The
-`nextWear` + `next` cursor remembers both the wear and the offset; `lastComplete` records
-when a full five-wear pass finishes.
+The workflow runs every two hours, with a short test on code pushes. Requests
+are deliberately throttled to be polite to Steam; one full scan may require
+multiple scheduled runs. HTTP failures don't advance the cursor and runs with
+no new usable prices **fail**, rather than silently republishing stale data.
+
+Run local tests: `node --test tests/fetch_prices.test.mjs`.

@@ -25,28 +25,6 @@ jobs:
           node-version: '22'
       - name: Test collector and failure handling
         run: node --test tests/fetch_prices.test.mjs
-      - name: Probe exact-wear Steam price API
-        if: github.event_name == 'push'
-        run: |
-          node --input-type=module <<'JS'
-          const name = 'AK-47 | Redline (Field-Tested)';
-          const requests = [
-            ['overview', 'https://steamcommunity.com/market/priceoverview/?'+new URLSearchParams({country:'US',currency:'1',appid:'730',market_hash_name:name}), {}],
-            ['orderbook', 'https://steamcommunity.com/market/orderbook?'+new URLSearchParams({q:'Load',qp:JSON.stringify([730,name])}), {}],
-            ['listing', 'https://steamcommunity.com/market/listings/730/'+encodeURIComponent(name), {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify([{appid:730,strItemName:name,filters:{},accessoryFilters:{},propertyFilters:{},price:{eCurrency:1},start:0}])}],
-          ];
-          for(const [label,url,opts] of requests) {
-            try {
-              const r=await fetch(url,{...opts,signal:AbortSignal.timeout(12000),headers:{'User-Agent':'Mozilla/5.0','Accept-Language':'en-US',...(opts.headers||{})}});
-              const body=await r.text();let parsed;try{parsed=JSON.parse(body)}catch{}
-              console.log('PROBE',label,r.status,parsed?JSON.stringify({
-                keys:Object.keys(parsed),success:parsed.success,lowest_price:parsed.lowest_price,
-                sample:parsed.data?Object.fromEntries(Object.entries(parsed.data).slice(0,6)):undefined,
-                listings:parsed.listings?.slice(0,1)
-              }).slice(0,700):body.slice(0,200));
-            }catch(e){console.log('PROBE',label,'ERROR',e.message);}
-          }
-          JS
       - name: Load previous prices without losing old data
         run: |
           git fetch --depth=1 origin prices || true
@@ -56,8 +34,7 @@ jobs:
         env:
           MAX_MINUTES: ${{ github.event_name == 'push' && '2' || '45' }}
           MAX_REQUESTS: ${{ github.event_name == 'push' && '2' || '' }}
-          PAUSE_MS: '8000'
-          DEBUG_MARKET: '1'
+          PAUSE_MS: '4000'
           RETRIES: '2'
           RETRY_MS: '15000'
       - name: Publish only after a verified price update

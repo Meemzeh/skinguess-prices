@@ -1,201 +1,144 @@
-// Collects the current lowest Steam Community Market price of every CS2 skin, per wear, into prices.json for
-// SKINGUESS (skinguess.eu). Runs in GitHub Actions (.github/workflows/prices.yml) in this public repository; the
-// result is force-pushed to the `prices` branch and the site reads it from raw.githubusercontent.com.
-//
-// Steam has no official market API. This walks the market's search results (100 listings per request, only the
-// skin categories) slowly and politely. If Steam answers "too many requests", it waits and retries; pages that
-// still fail keep the price from the previous run, so a bad run never wipes the list.
-//
-// Usage: node scripts/fetch_prices.mjs <old prices.json or missing> <new prices.json>
+// Individual, per-wear Steam Community Market prices for SKINGUESS.
+// Steam's post-November-2026 grouped Search response shows only one arbitrary
+// wear per skin. Read the exact Market hash name from the order book instead.
+// The previous prices are preserved on transient failures; a run without new
+// quotes cannot overwrite the published file.
 import fs from 'node:fs';
-
 const [, , OLD, OUT] = process.argv;
 const WEARS = ['Factory New', 'Minimal Wear', 'Field-Tested', 'Well-Worn', 'Battle-Scarred'];
-const TYPES = ['CSGO_Type_Pistol','CSGO_Type_SMG','CSGO_Type_Rifle','CSGO_Type_SniperRifle','CSGO_Type_Shotgun','CSGO_Type_Machinegun','CSGO_Type_Knife','Type_Hands','CSGO_Tool_Taser'];
-const QUALITY = ['normal','tournament','unusual']; // no StatTrak
 const BASE = process.env.STEAM_BASE || 'https://steamcommunity.com';
-const PAGE = 30; // grouped items on the rebuilt Steam Market
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+const MANIFEST = JSON.parse(fs.readFileSync(new URL('./skin-manifest.json', import.meta.url), 'utf8'));
+const sleep = ms => new Promise(r=>setTimeout(r,ms));
+const HEADERS = {'Accept':'application/json','Accept-Language':'en-US,en;q=0.9',
+  'User-Agent':'Mozilla/5.0 (compatible; skinguess-prices/3.0; +https://skinguess.eu)'};
 
-// "Souvenir AWP | Dragon Lore (Factory New)" -> { sv: true, name: "AWP | Dragon Lore", wear: 0 }
-export function parseName(hash) {
-  const m = /^(.*) \(([^()]+)\)$/.exec(hash || '');
-  if (!m) return null;
-  const wear = WEARS.indexOf(m[2]);
-  if (wear < 0) return null;
-  let name = m[1], sv = false;
-  if (name.includes('StatTrak')) return null;
-  if (name.startsWith('Souvenir ')) { sv = true; name = name.slice(9); }
-  return { sv, name, wear };
-}
-
-// The market search only answers in US dollars, so the euro rate of the European Central Bank is stored with
-// the prices and the site converts. <Cube currency='USD' rate='1.0812'/> means 1 euro = 1.0812 dollar.
-export function parseEcb(xml) {
-  const r = Number((/currency=['"]USD['"]\s+rate=['"]([\d.]+)['"]/.exec(xml || '') || [])[1]);
-  const d = (/time=['"](\d{4}-\d{2}-\d{2})['"]/.exec(xml || '') || [])[1] || null;
-  return r > 0.5 && r < 2 ? { rate: r, date: d } : null;
-}
-async function eurRate(fetchFn = fetch) {
-  try {
-    const r = await fetchFn(process.env.ECB_URL || 'https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml');
-    return r.ok ? parseEcb(await r.text()) : null;
-  } catch (e) { return null; }
-}
-
-// The new Steam Community Market (November 2026) uses /market/actions or structured
-// /market/search; the old /market/search/render/ API started returning HTTP 404.
-// Price is seller subtotal + Steam fee + publisher fee (buyer total), in USD cents.
 export function parseUsdCents(value) {
-  const m = typeof value === 'string' ? /^\$\s?((?:\d{1,3}(?:,\d{3})+|\d+))(?:\.(\d{2}))?$/.exec(value.trim()) : null;
-  if (!m) return null;
-  const cents = Number(m[1].replaceAll(',', '')) * 100 + Number(m[2] || 0);
-  return Number.isSafeInteger(cents) ? cents : null;
+  const m = typeof value==='string' ? /^\$\s?((?:\d{1,3}(?:,\d{3})+|\d+))(?:\.(\d{2}))?$/.exec(value.trim()) : null;
+  if(!m)return null;
+  const cents=Number(m[1].replaceAll(',',''))*100+Number(m[2]||0);
+  return Number.isSafeInteger(cents)?cents:null;
 }
-export function parseMarketRow(it) {
-  const p = parseName(it?.strHash) || parseName(it?.asset_description?.market_hash_name);
-  if (!p) return null;
-  if (Number.isInteger(it.sell_price_cents)) return { ...p, cents: it.sell_price_cents }; // opt-out legacy fallback
-  if (it.eCurrency !== 1 || !Number.isInteger(it.cSellOrders) || it.cSellOrders < 0) return null;
-  if (it.cSellOrders === 0) return { ...p, cents: null };
-  const subtotal = parseUsdCents(it.strMinSellSubtotal);
-  if (subtotal == null || !Number.isInteger(it.unSteamFee) || it.unSteamFee < 0 ||
-      !Number.isInteger(it.unPublisherFee) || it.unPublisherFee < 0) return null;
-  const cents = subtotal + it.unSteamFee + it.unPublisherFee;
-  return Number.isSafeInteger(cents) && cents > 0 ? { ...p, cents } : null;
+export function parseEcb(xml) {
+  const r=Number((/currency=['"]USD['"]\s+rate=['"]([\d.]+)['"]/.exec(xml||'')||[])[1]);
+  const date=(/time=['"](\d{4}-\d{2}-\d{2})['"]/.exec(xml||'')||[])[1]||null;
+  return r>0.5&&r<2?{rate:r,date}:null;
 }
-export function marketRequests(start, wear=0) {
-  if(!Number.isInteger(wear)||wear<0||wear>=WEARS.length)throw new Error('Invalid wear filter');
-  const q = [{ appid:730, count:PAGE, start, sort:1, direction:1,
-    filters:{ Type:TYPES, Quality:QUALITY, Exterior:['WearCategory'+wear] }, accessoryFilters:{}, price:{eCurrency:1},
-    bSearchDescriptions:false }];
-  const params = new URLSearchParams({q:'Search',qp:JSON.stringify(q)});
-  const headers = {Accept:'application/json','Accept-Language':'en-US,en;q=0.9',
-    'User-Agent':'Mozilla/5.0 (compatible; skinguess-prices/2.0; +https://skinguess.eu)',
-    Origin:BASE, Referer:BASE+'/market/search?appid=730'};
-  const old = new URLSearchParams({query:'',start:String(start),count:String(PAGE),
-    search_descriptions:'0',sort_column:'name',sort_dir:'asc',appid:'730',norender:'1'});
-  ['Pistol','SMG','Rifle','SniperRifle','Shotgun','Machinegun','Knife'].forEach(t=>old.append('category_730_Type[]','tag_CSGO_Type_'+t));
-  ['tag_Type_Hands','tag_CSGO_Tool_Taser'].forEach(t=>old.append('category_730_Type[]',t));
-  ['tag_normal','tag_tournament','tag_unusual'].forEach(t=>old.append('category_730_Quality[]',t));
-  old.append('category_730_Exterior[]','tag_WearCategory'+wear);
-  return [
-    {name:'actions',url:BASE+'/market/actions?'+params,options:{headers:{...headers,'x-valve-request-type':'queryAction'}}},
-    {name:'POST search',url:BASE+'/market/search',options:{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify(q)}},
-    {name:'opt-out legacy',url:BASE+'/market/search/render/?'+old,options:{headers:{...headers,Cookie:'bMarketOptOut=1'}}},
-  ];
-}
-export function normalizePage(body, start) {
-  const data = body?.data ?? body;
-  // Legacy opt-out is only used as a fallback. Its sell_price already includes fees.
-  const legacy = data && data.success && Array.isArray(data.results) && data.results.every(r=>typeof r.hash_name==='string');
-  const rows = legacy ? data.results.map(r=>({strHash:r.hash_name,
-    sell_price_cents: r.sell_listings > 0 && Number.isSafeInteger(r.sell_price) ? r.sell_price : null})) : data?.results;
-  if (!data || !Number.isSafeInteger(data.start) || data.start!==start ||
-      !Number.isSafeInteger(data.total_count) || data.total_count<0 || !Array.isArray(rows) ||
-      rows.length>PAGE || (start<data.total_count && rows.length===0)) {
-    throw new Error('Invalid/empty Steam search page; refusing to skip data');
+export function buildTasks(manifest=MANIFEST) {
+  if(manifest.format!==1 || typeof manifest.dataSha!=='string'||!Array.isArray(manifest.skins))throw new Error('Invalid skin manifest');
+  const out=[];
+  for(const entry of manifest.skins) {
+    const [name,mask,sv,normal]=entry;
+    if(typeof name!=='string'||!Number.isInteger(mask)||mask<1||mask>31||![0,1].includes(sv)||![0,1].includes(normal))throw new Error('Invalid manifest skin row');
+    for(let wear=0;wear<5;wear++)if(mask&(1<<wear)){
+      if(normal)out.push([name,wear,0]);
+      if(sv)out.push([name,wear,1]);
+    }
   }
-  return { start:data.start, total_count:data.total_count, results:rows };
+  return out;
 }
-export async function fetchMarketPage(start, wear=0, {fetchFn=fetch, wait=sleep, retries=3, retryMs=30000}={}) {
+export function hashName([name,wear,sv]) {
+  return (sv?'Souvenir ':'')+name+' ('+WEARS[wear]+')';
+}
+export function parseOrderbook(body) {
+  const book=body?.data?.data??body?.data;
+  if(!book||book.success!==true||book.eCurrency!==1)throw new Error('Unexpected Steam orderbook schema/currency');
+  if(book.cSellOrders===0 && book.amtMinSellOrder==null)return null;
+  const value=book.amtMinSellOrder;
+  if(!Number.isSafeInteger(value)||value<=0)throw new Error('Invalid Steam orderbook price');
+  return value;
+}
+export function parseOverview(body) {
+  if(!body || typeof body.success!=='boolean')throw new Error('Invalid priceoverview response');
+  if(!body.success || !body.lowest_price)return null;
+  const cents=parseUsdCents(body.lowest_price);
+  if(cents===null||cents<=0)throw new Error('Invalid USD priceoverview quote');
+  return cents;
+}
+export function quoteRequests(hash) {
+  const book=new URL('/market/orderbook',BASE);
+  book.search=new URLSearchParams({q:'Load',qp:JSON.stringify([730,hash])}).toString();
+  const overview=new URL('/market/priceoverview/',BASE);
+  overview.search=new URLSearchParams({country:'US',currency:'1',appid:'730',market_hash_name:hash}).toString();
+  return [{name:'orderbook',url:book.toString(),parse:parseOrderbook},
+    {name:'priceoverview',url:overview.toString(),parse:parseOverview}];
+}
+export async function fetchQuote(hash,{fetchFn=fetch,wait=sleep,retries=3,retryMs=20000}={}) {
   let lastError;
-  for (const request of marketRequests(start,wear)) {
-    for (let attempt=0;attempt<retries;attempt++) {
+  for(const api of quoteRequests(hash)){
+    for(let attempt=0;attempt<retries;attempt++){
       try {
-        const r=await fetchFn(request.url,{...request.options,signal:AbortSignal.timeout(25000)});
-        if(!r.ok){const e=new Error(request.name+' HTTP '+r.status);e.status=r.status;throw e;}
-        const body=await r.json();
-        if(process.env.DEBUG_MARKET==='1' && start===0) {
-          const data=body?.data??body;
-          console.log('Market probe '+request.name+': '+JSON.stringify({
-            grouping:data?.grouping,total:data?.total_count,
-            rows:data?.results?.slice(0,5).map(x=>({
-              strHash:x.strHash,market_hash_name:x.asset_description?.market_hash_name,
-              group:x.asset_description?.market_bucket_group_name,
-              price:x.strMinSellSubtotal,fees:[x.unSteamFee,x.unPublisherFee]
-            })),
-            exteriorFacet:data?.facets?.find?.(f=>String(f.name||f.key||f.category||'').includes('Exterior')),
-          }));
+        const r=await fetchFn(api.url,{headers:HEADERS,signal:AbortSignal.timeout(20000)});
+        if(!r.ok) {
+          const err=new Error(api.name+' HTTP '+r.status);
+          err.status=r.status;
+          throw err;
         }
-        return normalizePage(body,start);
+        return api.parse(await r.json());
       } catch(e) {
         lastError=e;
-        console.warn('Steam page '+start+': '+e.message+' ('+request.name+', attempt '+(attempt+1)+'/'+retries+')');
-        if([400,404,405,410,415].includes(e.status)) break;
-        if(attempt+1<retries) await wait(retryMs*(attempt+1));
+        console.warn('Steam '+api.name+' '+hash+': '+e.message+' ('+(attempt+1)+'/'+retries+')');
+        if([400,404,405,410].includes(e.status))break;
+        if(attempt+1<retries)await wait(retryMs*(attempt+1));
       }
     }
   }
-  throw new Error('Could not refresh Steam page '+start+': '+(lastError?.message||'unknown error'));
+  throw new Error('No valid quote for '+hash+': '+(lastError?.message||'unknown error'));
 }
-export async function collectPrices(old={}, {
-  fetchFn=fetch, wait=sleep, now=()=>Date.now(), maxMinutes=45,
-  maxRequests=Infinity, pauseMs=8000, retries=3, retryMs=30000
-}={}) {
+async function exchangeRate(fetchFn,old){
+  try{
+    const r=await fetchFn(process.env.ECB_URL || 'https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml',{signal:AbortSignal.timeout(15000)});
+    const parsed=r.ok?parseEcb(await r.text()):null;
+    return {usdPerEur:parsed?.rate||old.usdPerEur||null,rateDate:parsed?.date||old.rateDate||null};
+  }catch {return {usdPerEur:old.usdPerEur||null,rateDate:old.rateDate||null};}
+}
+export async function collectPrices(old={},{
+  fetchFn=fetch,wait=sleep,now=()=>Date.now(),
+  maxMinutes=45,maxRequests=Infinity,pauseMs=4000,retries=3,retryMs=20000,
+  manifest=MANIFEST
+}={}){
+  const tasks=buildTasks(manifest);
   const usd=structuredClone(old.usd||{}),sv=structuredClone(old.sv||{});
-  // New Market searches group all exteriors into one result per skin.
-  // Search each exterior separately to actually collect all five wear prices.
-  // Reset the cursor when upgrading from the unfiltered (scanVersion 1) feed.
-  const valid = old.scanVersion===2 && Number.isInteger(old.nextWear) &&
-    old.nextWear>=0 && old.nextWear<WEARS.length;
-  let wear=valid?old.nextWear:0;
-  let start=valid?Number(old.next):0;
-  const previousTotal=Number(old.total);
-  if(!Number.isSafeInteger(start)||start<0||
-     (Number.isSafeInteger(previousTotal)&&previousTotal>0&&start>=previousTotal)) {
-    console.log('Resetting invalid cursor '+old.next+' (previous total '+old.total+') to 0');
-    start=0;
+  let next=Number(old.next);
+  if(old.scanVersion!==3||old.manifestId!==manifest.dataSha||!Number.isSafeInteger(next)||next<0||next>=tasks.length){
+    console.log('Resetting price cursor for exact-wear Steam API: '+old.next+' -> 0');
+    next=0;
   }
-  if(!valid)console.log('Starting five-wear scan from Factory New; previous cursor was unfiltered');
-  const first=start,firstWear=wear,deadline=now()+maxMinutes*60000;
-  let total=null,pages=0,recognized=0,priced=0,completed=false;
-  while(pages<maxRequests && (pages===0||now()<deadline)) {
-    let page=await fetchMarketPage(start,wear,{fetchFn,wait,retries,retryMs});
-    if(start>0&&start>=page.total_count) {
-      console.warn('Market shrank; restarting wear '+wear+' from 0');
-      start=0;page=await fetchMarketPage(0,wear,{fetchFn,wait,retries,retryMs});
-    }
-    total=page.total_count;
-    pages++;
-    for(const row of page.results) {
-      const p=parseMarketRow(row);
-      if(!p)continue;
-      if(p.wear!==wear)throw new Error('Steam ignored the exterior filter: expected '+WEARS[wear]+', got '+WEARS[p.wear]);
-      recognized++;
-      const map=p.sv?sv:usd;
-      (map[p.name] ||= [null,null,null,null,null])[p.wear]=p.cents;
-      if(p.cents!=null)priced++;
-    }
-    start+=page.results.length;
-    if(start>=total) {
-      start=0;wear=(wear+1)%WEARS.length;
-      console.log('Completed '+WEARS[(wear+WEARS.length-1)%WEARS.length]+': '+total+' results');
-      if(wear===0){completed=true;break;}
-      total=null;
-    }
-    if(pages<maxRequests && now()<deadline)await wait(pauseMs);
+  const first=next,deadline=now()+maxMinutes*60_000;
+  let checked=0,quoted=0,notListed=0,complete=false;
+  while(next<tasks.length && checked<maxRequests && (checked===0||now()<deadline)){
+    const task=tasks[next],hash=hashName(task);
+    // No skipped pages: throw before advancing on an HTTP error, invalid JSON or rate limit.
+    const cents=await fetchQuote(hash,{fetchFn,wait,retries,retryMs});
+    const [name,wear,isSouv]=task;
+    const book=isSouv?sv:usd;
+    (book[name] ||= [null,null,null,null,null])[wear]=cents;
+    checked++;
+    if(cents==null)notListed++;else quoted++;
+    next++;
+    if(checked<maxRequests && next<tasks.length && now()<deadline)await wait(pauseMs);
   }
-  if(!priced)throw new Error('No usable new Steam prices ('+pages+' pages, '+recognized+' rows); refusing to republish old data');
-  const ecb=await eurRate(fetchFn);
-  const updated=new Date(now()).toISOString();
-  console.log('done: '+pages+' pages, '+priced+' priced entries, wear '+firstWear+' -> '+wear+', cursor '+first+' -> '+start);
-  return {updated,next:start,nextWear:wear,scanVersion:2, total,
-    lastComplete:completed?updated:(old.lastComplete||null),currency:'USD',
-    usdPerEur:ecb?.rate||old.usdPerEur||null,rateDate:ecb?.date||old.rateDate||null,
-    source:'Steam Community Market lowest sell listing including fees; ECB EUR rate',usd,sv};
+  if(next>=tasks.length){next=0;complete=true;}
+  if(!quoted)throw new Error('Zero active prices returned; refusing to republish the previous data');
+  const nowIso=new Date(now()).toISOString();
+  const rate=await exchangeRate(fetchFn,old);
+  console.log('done: '+checked+' exact wear listings checked, '+quoted+' quotes, '+notListed+' without listings; cursor '+first+' -> '+next+' of '+tasks.length);
+  return {updated:nowIso,next,total:tasks.length,scanVersion:3,manifestId:manifest.dataSha,
+    lastComplete:complete?nowIso:(old.lastComplete||null),currency:'USD',...rate,
+    source:'Steam exact-wear orderbook lowest buyer price (USD cents); ECB euro rate',
+    usd,sv};
 }
-async function main() {
-  let old={};
-  try{old=JSON.parse(fs.readFileSync(OLD,'utf8'));}catch{}
+async function main(){
+  if(!OLD||!OUT)throw new Error('Usage: node scripts/fetch_prices.mjs old.json out.json');
+  let old={};try{old=JSON.parse(fs.readFileSync(OLD,'utf8'));}catch{}
   const result=await collectPrices(old,{
-    maxMinutes:Number(process.env.MAX_MINUTES||45),maxRequests:Number(process.env.MAX_REQUESTS||Infinity),
-    pauseMs:Number(process.env.PAUSE_MS??8000),retries:Number(process.env.RETRIES||3),
-    retryMs:Number(process.env.RETRY_MS??30000)});
-  const temp=OUT+'.tmp';
-  fs.writeFileSync(temp,JSON.stringify(result));
-  fs.renameSync(temp,OUT);
+    maxMinutes:Number(process.env.MAX_MINUTES||45),
+    maxRequests:Number(process.env.MAX_REQUESTS||Infinity),
+    pauseMs:Number(process.env.PAUSE_MS??4000),
+    retries:Number(process.env.RETRIES||3),
+    retryMs:Number(process.env.RETRY_MS??20000)
+  });
+  const temp=OUT+'.tmp';fs.writeFileSync(temp,JSON.stringify(result));fs.renameSync(temp,OUT);
 }
-if(process.argv[1]&&import.meta.url===new URL('file://'+process.argv[1]).href) {
+if(process.argv[1]&&import.meta.url===new URL('file://'+process.argv[1]).href){
   main().catch(e=>{console.error('PRICE UPDATE FAILED:',e.message);process.exitCode=1;});
 }
