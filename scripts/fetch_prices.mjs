@@ -40,8 +40,9 @@ export function hashName([name,wear,sv]) {
   return (sv?'Souvenir ':'')+name+' ('+WEARS[wear]+')';
 }
 export function parseOrderbook(body) {
-  const book=body?.data?.data??body?.data;
-  if(!book||book.success!==true||book.eCurrency!==1)throw new Error('Unexpected Steam orderbook schema/currency');
+  const wrapper=body?.data;
+  const book=wrapper?.data??wrapper;
+  if(!wrapper||wrapper.success!==true||!book||book.eCurrency!==1)throw new Error('Unexpected Steam orderbook schema/currency');
   if(book.cSellOrders===0 && book.amtMinSellOrder==null)return null;
   const value=book.amtMinSellOrder;
   if(!Number.isSafeInteger(value)||value<=0)throw new Error('Invalid Steam orderbook price');
