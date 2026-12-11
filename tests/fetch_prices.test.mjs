@@ -42,6 +42,10 @@ test('uses orderbook then fallback priceoverview when needed',async()=>{
   const v=await fetchQuote('AK-47 | Redline (Field-Tested)',{fetchFn,wait,retries:1});
   assert.equal(v,2787);assert.equal(seen.length,2);
 });
+test('a market hash missing from both APIs has no quote instead of trapping the cursor',async()=>{
+  const fetchFn=async()=>response({},404);
+  assert.equal(await fetchQuote('Zeus x27 | Unlisted (Factory New)',{fetchFn,wait,retries:1}),null);
+});
 test('corrupt legacy cursor is reset; exact wear updates only its own slot',async()=>{
   const old={next:17500,total:12562,usdPerEur:1.08,usd:{'AK-47 | Redline':[null,1500,3000,null,null]}};
   const fetchFn=async(url)=>url.includes('ecb.europa.eu')?{ok:false}:response(orderbook(2500));

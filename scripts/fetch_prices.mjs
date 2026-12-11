@@ -64,7 +64,7 @@ export function quoteRequests(hash) {
     {name:'priceoverview',url:overview.toString(),parse:parseOverview}];
 }
 export async function fetchQuote(hash,{fetchFn=fetch,wait=sleep,retries=3,retryMs=20000}={}) {
-  let lastError;
+  let lastError, notFound=0;
   for(const api of quoteRequests(hash)){
     for(let attempt=0;attempt<retries;attempt++){
       try {
@@ -77,12 +77,16 @@ export async function fetchQuote(hash,{fetchFn=fetch,wait=sleep,retries=3,retryM
         return api.parse(await r.json());
       } catch(e) {
         lastError=e;
+        if(e.status===404)notFound++;
         console.warn('Steam '+api.name+' '+hash+': '+e.message+' ('+(attempt+1)+'/'+retries+')');
         if([400,404,405,410].includes(e.status))break;
         if(attempt+1<retries)await wait(retryMs*(attempt+1));
       }
     }
   }
+  // Both valid APIs returned item-specific 404: the wear is not listed on Steam.
+  // If the entire API becomes unavailable the batch still fails (zero new quotes).
+  if(notFound===quoteRequests(hash).length)return null;
   throw new Error('No valid quote for '+hash+': '+(lastError?.message||'unknown error'));
 }
 async function exchangeRate(fetchFn,old){
