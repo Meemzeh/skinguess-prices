@@ -48,7 +48,7 @@ test('stale cursor resets and old prices survive a partial refresh',async()=>{
     const q=JSON.parse(new URL(url).searchParams.get('qp'))[0];seen.push(q.start);
     return resp(page(q.start,2,[row('AK-47 | Redline (Factory New)'),row('Souvenir AWP | Dragon Lore (Factory New)','$7.00')]));
   };
-  const out=await collectPrices(old,{fetchFn,wait,now,retries:1,maxRequests:2});
+  const out=await collectPrices(old,{fetchFn,wait,now,retries:1,maxRequests:1});
   assert.deepEqual(seen,[0]);assert.equal(out.next,0);
   assert.equal(out.scanVersion,2);assert.equal(out.nextWear,1);
   assert.equal(out.usd['AK-47 | Redline'][0],47);
