@@ -105,7 +105,20 @@ export async function fetchMarketPage(start, wear=0, {fetchFn=fetch, wait=sleep,
       try {
         const r=await fetchFn(request.url,{...request.options,signal:AbortSignal.timeout(25000)});
         if(!r.ok){const e=new Error(request.name+' HTTP '+r.status);e.status=r.status;throw e;}
-        return normalizePage(await r.json(),start);
+        const body=await r.json();
+        if(process.env.DEBUG_MARKET==='1' && start===0) {
+          const data=body?.data??body;
+          console.log('Market probe '+request.name+': '+JSON.stringify({
+            grouping:data?.grouping,total:data?.total_count,
+            rows:data?.results?.slice(0,5).map(x=>({
+              strHash:x.strHash,market_hash_name:x.asset_description?.market_hash_name,
+              group:x.asset_description?.market_bucket_group_name,
+              price:x.strMinSellSubtotal,fees:[x.unSteamFee,x.unPublisherFee]
+            })),
+            exteriorFacet:data?.facets?.find?.(f=>String(f.name||f.key||f.category||'').includes('Exterior')),
+          }));
+        }
+        return normalizePage(body,start);
       } catch(e) {
         lastError=e;
         console.warn('Steam page '+start+': '+e.message+' ('+request.name+', attempt '+(attempt+1)+'/'+retries+')');

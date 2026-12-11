@@ -35,6 +35,7 @@ jobs:
           MAX_MINUTES: ${{ github.event_name == 'push' && '2' || '45' }}
           MAX_REQUESTS: ${{ github.event_name == 'push' && '2' || '' }}
           PAUSE_MS: '8000'
+          DEBUG_MARKET: '1'
           RETRIES: '2'
           RETRY_MS: '15000'
       - name: Publish only after a verified price update
