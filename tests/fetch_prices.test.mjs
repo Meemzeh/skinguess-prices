@@ -72,7 +72,7 @@ test('systematic 429s fail the batch without publishing a stale snapshot',async(
 });
 test('zero new quoted values cannot mark old data fresh',async()=>{
   const fetchFn=async()=>response(orderbook(null));
-  await assert.rejects(()=>collectPrices({updated:'2026-11-24'},{fetchFn,wait,now,manifest:mini,maxRequests:1,retries:1}),/Zero active prices/);
+  await assert.rejects(()=>collectPrices({updated:'2026-11-24'},{fetchFn,wait,now,manifest:mini,maxRequests:1,retries:1}),/No new Steam prices/);
 });
 
 
@@ -117,7 +117,7 @@ test('one unavailable skin gets queued without losing prices or blocking others'
   assert.deepEqual(first.failedIndexes,[1]);
   assert.equal(first.next,3);
   assert.equal(first.lastComplete,null);
-  assert.equal(first.usd['AK-47 | Redline'][2],undefined);
+  assert.equal(first.usd['AK-47 | Redline'][2],null);
   missing=false;
   const second=await collectPrices(first, {fetchFn,wait,now,manifest:mini,
     maxRequests:2,retries:1,pauseMs:0,concurrency:1});
