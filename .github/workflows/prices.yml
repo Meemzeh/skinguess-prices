@@ -33,8 +33,10 @@ jobs:
         run: node scripts/fetch_prices.mjs /tmp/old.json /tmp/prices.json
         env:
           MAX_MINUTES: ${{ github.event_name == 'push' && '2' || '45' }}
-          MAX_REQUESTS: ${{ github.event_name == 'push' && '2' || '' }}
-          PAUSE_MS: '4000'
+          MAX_REQUESTS: ${{ github.event_name == 'push' && '12' || '' }}
+          PAUSE_MS: '2500'
+          CONCURRENCY: '2'
+          MAX_FAILURE_STREAK: '5'
           RETRIES: '2'
           RETRY_MS: '15000'
       - name: Publish only after a verified price update

@@ -18,16 +18,25 @@ This covers 10,451 normal/Souvenir wear combinations, including items that had
 no price in the previous cache. Not every variant has active Market listings.
 The manifest must be regenerated when the game's skin catalog changes.
 
-Every successful batch retains other prices, checkpoints its `next` cursor, and
-updates `updated`. `lastComplete` is set only after **all** wear combinations
-have been checked. The `prices` branch retains a compact `prices.json`
+The collector schedules at most **two parallel workers** and spaces Steam requests
+by **2.5 seconds globally** (including retries and fallback calls). When Steam
+responds HTTP 429 or 503 it increases a shared cooldown, with a maximum
+of two minutes, so workers do not hammer an unavailable server.
+
+Every successful batch retains previously saved quotes and checkpoints the
+`next` cursor plus `failedIndexes` for any temporarily unavailable variants.
+Failed variants get retried in subsequent runs without blocking thousands of
+other skins. Several consecutive errors trip a circuit breaker. The
+`lastBatch` summary records checked/quoted/unlisted/failed counts.
+`lastComplete` is set only after **all** wear combinations have been checked
+and the retry queue is empty. The `prices` branch retains a compact `prices.json`
 with `usd`/`sv` arrays `[FN, MW, FT, WW, BS]` and the ECB `usdPerEur` rate.
 The website reads
 `https://raw.githubusercontent.com/Meemzeh/skinguess-prices/prices/prices.json`.
 
-The workflow runs every two hours, with a short test on code pushes. Requests
-are deliberately throttled to be polite to Steam; one full scan may require
-multiple scheduled runs. HTTP failures don't advance the cursor and runs with
-no new usable prices **fail**, rather than silently republishing stale data.
+The workflow runs every two hours, with a short test on code pushes. Requests are deliberately throttled to be polite to Steam; one full scan may
+require multiple scheduled runs. HTTP failures keep old quotes and are tracked
+in the retry queue. Runs with no new usable prices **fail**, instead of
+silently republishing stale data.
 
 Run local tests: `node --test tests/fetch_prices.test.mjs`.

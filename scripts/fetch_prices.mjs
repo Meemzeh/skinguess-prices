@@ -63,31 +63,71 @@ export function quoteRequests(hash) {
   return [{name:'orderbook',url:book.toString(),parse:parseOrderbook},
     {name:'priceoverview',url:overview.toString(),parse:parseOverview}];
 }
-export async function fetchQuote(hash,{fetchFn=fetch,wait=sleep,retries=3,retryMs=20000}={}) {
-  let lastError, notFound=0;
+
+/**
+ * A shared gate limits all outgoing Steam requests, including retries and
+ * fallback calls. Only two workers can be in flight at once; the gate keeps
+ * their request starts spaced apart. A 429/503 slows EVERY worker down.
+ */
+export function createRequestGate({pauseMs=2500,now=()=>Date.now(),wait=sleep}={}) {
+  if(!Number.isFinite(pauseMs)||pauseMs<0)throw new Error('Invalid request spacing');
+  let queue=Promise.resolve(),nextAllowed=0,rateHits=0;
+  return {
+    enter(){
+      const turn=queue.then(async()=>{
+        const slot=Math.max(now(),nextAllowed);
+        nextAllowed=slot+pauseMs;
+        if(slot>now())await wait(slot-now());
+      });
+      queue=turn.catch(()=>{});
+      return turn;
+    },
+    response(status,retryAfter=null){
+      if(status===429||status===503||status===502){
+        rateHits=Math.min(6,rateHits+1);
+        const backoff=Math.min(120_000,Math.max(15_000*2**(rateHits-1),retryAfter||0));
+        nextAllowed=Math.max(nextAllowed,now()+backoff);
+        console.warn('Steam rate limit / server busy (HTTP '+status+'); global cooldown '+Math.round(backoff/1000)+'s');
+      } else if(status>=200&&status<300) rateHits=Math.max(0,rateHits-1);
+    }
+  };
+}
+function retryAfterMs(headers) {
+  const value=headers?.get?.('retry-after');
+  if(!value)return null;
+  const seconds=Number(value);
+  const ms=Number.isFinite(seconds)?seconds*1000:Date.parse(value)-Date.now();
+  return Number.isFinite(ms)&&ms>0?Math.min(ms,120_000):null;
+}
+export async function fetchQuote(hash,{fetchFn=fetch,wait=sleep,retries=3,retryMs=15000,gate=null}={}) {
+  let lastError,notFound=0;
   for(const api of quoteRequests(hash)){
     for(let attempt=0;attempt<retries;attempt++){
-      try {
+      try{
+        if(gate)await gate.enter();
         const r=await fetchFn(api.url,{headers:HEADERS,signal:AbortSignal.timeout(20000)});
-        if(!r.ok) {
+        gate?.response(r.status,retryAfterMs(r.headers));
+        if(!r.ok){
           const err=new Error(api.name+' HTTP '+r.status);
           err.status=r.status;
           throw err;
         }
         return api.parse(await r.json());
-      } catch(e) {
+      }catch(e){
         lastError=e;
         if(e.status===404)notFound++;
         console.warn('Steam '+api.name+' '+hash+': '+e.message+' ('+(attempt+1)+'/'+retries+')');
-        if([400,404,405,410].includes(e.status))break;
-        if(attempt+1<retries)await wait(retryMs*(attempt+1));
+        if([400,403,404,405,410].includes(e.status))break;
+        // All workers have already been slowed by the shared gate for 429s.
+        if(attempt+1<retries&&!(gate&&[429,502,503].includes(e.status)))await wait(retryMs*(attempt+1));
       }
     }
   }
-  // Both valid APIs returned item-specific 404: the wear is not listed on Steam.
-  // If the entire API becomes unavailable the batch still fails (zero new quotes).
+  // Both APIs reported item-specific 404: treat as no active Steam listing.
   if(notFound===quoteRequests(hash).length)return null;
-  throw new Error('No valid quote for '+hash+': '+(lastError?.message||'unknown error'));
+  const error=new Error('No valid quote for '+hash+': '+(lastError?.message||'unknown error'));
+  error.status=lastError?.status||null;
+  throw error;
 }
 async function exchangeRate(fetchFn,old){
   try{
@@ -96,41 +136,87 @@ async function exchangeRate(fetchFn,old){
     return {usdPerEur:parsed?.rate||old.usdPerEur||null,rateDate:parsed?.date||old.rateDate||null};
   }catch {return {usdPerEur:old.usdPerEur||null,rateDate:old.rateDate||null};}
 }
+
+/**
+ * The queue is crash-safe: next is the first unassigned task and failedIndexes
+ * stores every request that could not be refreshed. The branch is only written
+ * after a batch with real prices; a failed item keeps its previously saved price.
+ *
+ * Retries are interleaved with new scans (one per five assigned tasks) so a
+ * permanently bad market listing cannot prevent all other skins from updating.
+ */
 export async function collectPrices(old={},{
-  fetchFn=fetch,wait=sleep,now=()=>Date.now(),
-  maxMinutes=45,maxRequests=Infinity,pauseMs=4000,retries=3,retryMs=20000,
-  manifest=MANIFEST
+  fetchFn=fetch,wait=sleep,now=()=>Date.now(),maxMinutes=45,
+  maxRequests=Infinity,pauseMs=2500,concurrency=2,retries=2,retryMs=15000,
+  maxFailureStreak=5,manifest=MANIFEST
 }={}){
-  const tasks=buildTasks(manifest);
-  const usd=structuredClone(old.usd||{}),sv=structuredClone(old.sv||{});
+  if(!Number.isInteger(concurrency)||concurrency<1||concurrency>4)throw new Error('Concurrency must be 1–4');
+  if(!(maxRequests>0)||!(maxMinutes>0)||!Number.isInteger(maxFailureStreak)||maxFailureStreak<1)throw new Error('Invalid run limits');
+  const tasks=buildTasks(manifest),usd=structuredClone(old.usd||{}),sv=structuredClone(old.sv||{});
   let next=Number(old.next);
-  if(old.scanVersion!==3||old.manifestId!==manifest.dataSha||!Number.isSafeInteger(next)||next<0||next>=tasks.length){
-    console.log('Resetting price cursor for exact-wear Steam API: '+old.next+' -> 0');
+  const compatible=[3,4].includes(old.scanVersion)&&old.manifestId===manifest.dataSha;
+  if(!compatible||!Number.isSafeInteger(next)||next<0||next>tasks.length){
+    console.log('Resetting invalid or legacy scan cursor '+old.next+' -> 0');
     next=0;
   }
-  const first=next,deadline=now()+maxMinutes*60_000;
-  let checked=0,quoted=0,notListed=0,complete=false;
-  while(next<tasks.length && checked<maxRequests && (checked===0||now()<deadline)){
-    const task=tasks[next],hash=hashName(task);
-    // No skipped pages: throw before advancing on an HTTP error, invalid JSON or rate limit.
-    const cents=await fetchQuote(hash,{fetchFn,wait,retries,retryMs});
-    const [name,wear,isSouv]=task;
-    const book=isSouv?sv:usd;
-    (book[name] ||= [null,null,null,null,null])[wear]=cents;
-    checked++;
-    if(cents==null)notListed++;else quoted++;
-    next++;
-    if(checked<maxRequests && next<tasks.length && now()<deadline)await wait(pauseMs);
+  const previousFailures=(compatible&&Array.isArray(old.failedIndexes)
+    ? [...new Set(old.failedIndexes.filter(i=>Number.isSafeInteger(i)&&i>=0&&i<tasks.length&&i<next))]
+    : []).sort((a,b)=>a-b);
+  if(next===tasks.length&&previousFailures.length===0)next=0;
+  const first=next,deadline=now()+maxMinutes*60_000,gate=createRequestGate({pauseMs,now,wait});
+  let retryCursor=0,assigned=0,successful=0,quoted=0,notListed=0,errorCount=0,failureStreak=0,halt=false;
+  const newFailures=[];
+  function takeTask(){
+    if(halt||assigned>=maxRequests||(assigned>0&&now()>=deadline))return null;
+    let index=null;
+    const retry=retryCursor<previousFailures.length;
+    if(retry&&(next>=tasks.length||(assigned+1)%5===0)) index=previousFailures[retryCursor++];
+    else if(next<tasks.length) index=next++;
+    else if(retry) index=previousFailures[retryCursor++];
+    if(index===null)return null;
+    assigned++;
+    return index;
   }
-  if(next>=tasks.length){next=0;complete=true;}
-  if(!quoted)throw new Error('Zero active prices returned; refusing to republish the previous data');
+  async function worker(){
+    while(true){
+      const index=takeTask();
+      if(index===null)return;
+      const task=tasks[index],hash=hashName(task);
+      try{
+        const cents=await fetchQuote(hash,{fetchFn,wait,retries,retryMs,gate});
+        const [name,wear,isSouvenir]=task;
+        const book=isSouvenir?sv:usd;
+        (book[name] ||= [null,null,null,null,null])[wear]=cents;
+        successful++;
+        if(cents===null)notListed++;
+        else quoted++;
+        failureStreak=0;
+      }catch(e){
+        newFailures.push(index);
+        errorCount++;
+        failureStreak++;
+        console.warn('Deferred '+hash+' to next run ('+e.message+')');
+        if(failureStreak>=maxFailureStreak){
+          console.error('Stopping early after '+failureStreak+' consecutive failures to avoid hammering Steam');
+          halt=true;
+        }
+      }
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(concurrency,Math.ceil(maxRequests===Infinity?concurrency:maxRequests))},()=>worker()));
+  // Retain retries not attempted due to the time budget or a circuit break.
+  newFailures.push(...previousFailures.slice(retryCursor));
+  const failedIndexes=[...new Set(newFailures)].sort((a,b)=>a-b);
+  if(!quoted)throw new Error('No new Steam prices ('+successful+' valid responses, '+errorCount+' failures); refusing to republish stale data');
+  const finished=next>=tasks.length&&failedIndexes.length===0;
   const nowIso=new Date(now()).toISOString();
   const rate=await exchangeRate(fetchFn,old);
-  console.log('done: '+checked+' exact wear listings checked, '+quoted+' quotes, '+notListed+' without listings; cursor '+first+' -> '+next+' of '+tasks.length);
-  return {updated:nowIso,next,total:tasks.length,scanVersion:3,manifestId:manifest.dataSha,
-    lastComplete:complete?nowIso:(old.lastComplete||null),currency:'USD',...rate,
-    source:'Steam exact-wear orderbook lowest buyer price (USD cents); ECB euro rate',
-    usd,sv};
+  console.log('done: '+assigned+' tasks, '+quoted+' prices, '+notListed+' unlisted, '+errorCount+
+    ' errors, '+failedIndexes.length+' pending; cursor '+first+' -> '+(finished?0:next)+' of '+tasks.length);
+  return {updated:nowIso,next:finished?0:next,total:tasks.length,scanVersion:4,manifestId:manifest.dataSha,
+    failedIndexes,lastBatch:{checked:assigned,quoted,unlisted:notListed,failed:errorCount},
+    lastComplete:finished?nowIso:(compatible?old.lastComplete||null:null),currency:'USD',...rate,
+    source:'Steam exact-wear orderbook lowest buyer price (USD cents); ECB euro rate',usd,sv};
 }
 async function main(){
   if(!OLD||!OUT)throw new Error('Usage: node scripts/fetch_prices.mjs old.json out.json');
@@ -138,7 +224,9 @@ async function main(){
   const result=await collectPrices(old,{
     maxMinutes:Number(process.env.MAX_MINUTES||45),
     maxRequests:Number(process.env.MAX_REQUESTS||Infinity),
-    pauseMs:Number(process.env.PAUSE_MS??4000),
+    pauseMs:Number(process.env.PAUSE_MS??2500),
+    concurrency:Number(process.env.CONCURRENCY??2),
+    maxFailureStreak:Number(process.env.MAX_FAILURE_STREAK??5),
     retries:Number(process.env.RETRIES||3),
     retryMs:Number(process.env.RETRY_MS??20000)
   });
