@@ -64,9 +64,10 @@ export function parseMarketRow(it) {
   const cents = subtotal + it.unSteamFee + it.unPublisherFee;
   return Number.isSafeInteger(cents) && cents > 0 ? { ...p, cents } : null;
 }
-export function marketRequests(start) {
+export function marketRequests(start, wear=0) {
+  if(!Number.isInteger(wear)||wear<0||wear>=WEARS.length)throw new Error('Invalid wear filter');
   const q = [{ appid:730, count:PAGE, start, sort:1, direction:1,
-    filters:{ Type:TYPES, Quality:QUALITY }, accessoryFilters:{}, price:{eCurrency:1},
+    filters:{ Type:TYPES, Quality:QUALITY, Exterior:['WearCategory'+wear] }, accessoryFilters:{}, price:{eCurrency:1},
     bSearchDescriptions:false }];
   const params = new URLSearchParams({q:'Search',qp:JSON.stringify(q)});
   const headers = {Accept:'application/json','Accept-Language':'en-US,en;q=0.9',
@@ -77,6 +78,7 @@ export function marketRequests(start) {
   ['Pistol','SMG','Rifle','SniperRifle','Shotgun','Machinegun','Knife'].forEach(t=>old.append('category_730_Type[]','tag_CSGO_Type_'+t));
   ['tag_Type_Hands','tag_CSGO_Tool_Taser'].forEach(t=>old.append('category_730_Type[]',t));
   ['tag_normal','tag_tournament','tag_unusual'].forEach(t=>old.append('category_730_Quality[]',t));
+  old.append('category_730_Exterior[]','tag_WearCategory'+wear);
   return [
     {name:'actions',url:BASE+'/market/actions?'+params,options:{headers:{...headers,'x-valve-request-type':'queryAction'}}},
     {name:'POST search',url:BASE+'/market/search',options:{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify(q)}},
@@ -96,9 +98,9 @@ export function normalizePage(body, start) {
   }
   return { start:data.start, total_count:data.total_count, results:rows };
 }
-export async function fetchMarketPage(start, {fetchFn=fetch, wait=sleep, retries=3, retryMs=30000}={}) {
+export async function fetchMarketPage(start, wear=0, {fetchFn=fetch, wait=sleep, retries=3, retryMs=30000}={}) {
   let lastError;
-  for (const request of marketRequests(start)) {
+  for (const request of marketRequests(start,wear)) {
     for (let attempt=0;attempt<retries;attempt++) {
       try {
         const r=await fetchFn(request.url,{...request.options,signal:AbortSignal.timeout(25000)});
@@ -119,39 +121,54 @@ export async function collectPrices(old={}, {
   maxRequests=Infinity, pauseMs=8000, retries=3, retryMs=30000
 }={}) {
   const usd=structuredClone(old.usd||{}),sv=structuredClone(old.sv||{});
+  // New Market searches group all exteriors into one result per skin.
+  // Search each exterior separately to actually collect all five wear prices.
+  // Reset the cursor when upgrading from the unfiltered (scanVersion 1) feed.
+  const valid = old.scanVersion===2 && Number.isInteger(old.nextWear) &&
+    old.nextWear>=0 && old.nextWear<WEARS.length;
+  let wear=valid?old.nextWear:0;
+  let start=valid?Number(old.next):0;
   const previousTotal=Number(old.total);
-  let start=Number(old.next);
   if(!Number.isSafeInteger(start)||start<0||
      (Number.isSafeInteger(previousTotal)&&previousTotal>0&&start>=previousTotal)) {
     console.log('Resetting invalid cursor '+old.next+' (previous total '+old.total+') to 0');
     start=0;
   }
-  const first=start, deadline=now()+maxMinutes*60000;
-  let total=null,pages=0,recognized=0,priced=0;
+  if(!valid)console.log('Starting five-wear scan from Factory New; previous cursor was unfiltered');
+  const first=start,firstWear=wear,deadline=now()+maxMinutes*60000;
+  let total=null,pages=0,recognized=0,priced=0,completed=false;
   while(pages<maxRequests && (pages===0||now()<deadline)) {
-    let page=await fetchMarketPage(start,{fetchFn,wait,retries,retryMs});
-    if(start>0&&start>=page.total_count){
-      console.warn('Market shrank; restarting from 0 instead of skipping items');
-      start=0;page=await fetchMarketPage(0,{fetchFn,wait,retries,retryMs});
+    let page=await fetchMarketPage(start,wear,{fetchFn,wait,retries,retryMs});
+    if(start>0&&start>=page.total_count) {
+      console.warn('Market shrank; restarting wear '+wear+' from 0');
+      start=0;page=await fetchMarketPage(0,wear,{fetchFn,wait,retries,retryMs});
     }
     total=page.total_count;
     pages++;
-    for(const row of page.results){
+    for(const row of page.results) {
       const p=parseMarketRow(row);
       if(!p)continue;
+      if(p.wear!==wear)throw new Error('Steam ignored the exterior filter: expected '+WEARS[wear]+', got '+WEARS[p.wear]);
       recognized++;
       const map=p.sv?sv:usd;
       (map[p.name] ||= [null,null,null,null,null])[p.wear]=p.cents;
       if(p.cents!=null)priced++;
     }
     start+=page.results.length;
-    if(start>=total){start=0;break;}
-    if(pages<maxRequests&&now()<deadline)await wait(pauseMs);
+    if(start>=total) {
+      start=0;wear=(wear+1)%WEARS.length;
+      console.log('Completed '+WEARS[(wear+WEARS.length-1)%WEARS.length]+': '+total+' results');
+      if(wear===0){completed=true;break;}
+      total=null;
+    }
+    if(pages<maxRequests && now()<deadline)await wait(pauseMs);
   }
   if(!priced)throw new Error('No usable new Steam prices ('+pages+' pages, '+recognized+' rows); refusing to republish old data');
   const ecb=await eurRate(fetchFn);
-  console.log('done: '+pages+' pages, '+priced+' priced skins, cursor '+first+' -> '+start+' of '+total);
-  return {updated:new Date(now()).toISOString(),next:start,total,currency:'USD',
+  const updated=new Date(now()).toISOString();
+  console.log('done: '+pages+' pages, '+priced+' priced entries, wear '+firstWear+' -> '+wear+', cursor '+first+' -> '+start);
+  return {updated,next:start,nextWear:wear,scanVersion:2, total,
+    lastComplete:completed?updated:(old.lastComplete||null),currency:'USD',
     usdPerEur:ecb?.rate||old.usdPerEur||null,rateDate:ecb?.date||old.rateDate||null,
     source:'Steam Community Market lowest sell listing including fees; ECB EUR rate',usd,sv};
 }

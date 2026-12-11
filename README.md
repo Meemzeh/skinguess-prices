@@ -26,3 +26,8 @@ changes them.
 The tests cover Steam's new JSON format, fee calculation, corrupt cursors, fallback requests,
 and failure behaviour. A push runs a short live smoke test before publishing; scheduled runs
 continue for up to 45 minutes. **Success means real new prices were retrieved**, not just an ECB update.
+
+The collector requests **each of the five exterior wear categories separately**. Steam's new grouped
+search otherwise returns only one market result per skin and misses the other wears. The
+`nextWear` + `next` cursor remembers both the wear and the offset; `lastComplete` records
+when a full five-wear pass finishes.
